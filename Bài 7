@@ -1,0 +1,861 @@
+import os
+import ssl
+import shutil
+import random
+import time
+import json
+import math
+import zipfile
+import urllib.request
+from pathlib import Path
+from datetime import datetime, timezone
+from dataclasses import dataclass, asdict
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.patches import Patch
+from PIL import Image
+
+try:
+    from IPython.display import display
+except ImportError:
+    display = print
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.data import Dataset, DataLoader
+import torchvision
+from torchvision.transforms import functional as TF, InterpolationMode, ColorJitter
+
+# ==============================================================================
+# 1. THIẾT LẬP MÔI TRƯỜNG VÀ CẤU HÌNH (01_config)
+# ==============================================================================
+assert torch.cuda.is_available(), "Không tìm thấy GPU CUDA. Hãy kiểm tra driver NVIDIA/PyTorch CUDA."
+DEVICE = torch.device("cuda:0")
+SEED = 42
+IMAGE_SIZE = 160
+BATCH_SIZE = 32
+NUM_WORKERS = 0 if os.name == "nt" else 2
+NUM_EPOCHS = 20
+LEARNING_RATE = 1e-3
+WEIGHT_DECAY = 1e-4
+
+NUM_CLASSES = 2
+IGNORE_INDEX = 255
+CLASS_NAMES = ["Background", "Polyp"]
+MEAN = (0.5, 0.5, 0.5)
+STD = (0.5, 0.5, 0.5)
+BASE_CHANNELS = 16
+
+BASE_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+RUN_ID = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+OUTPUT_DIR = BASE_DIR / "kvasir_segmentation_results" / RUN_ID
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+torch.backends.cudnn.benchmark = True
+torch.backends.cudnn.deterministic = False
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+seed_everything(SEED)
+config = dict(
+    seed=SEED, image_size=IMAGE_SIZE, batch_size=BATCH_SIZE,
+    num_workers=NUM_WORKERS, epochs=NUM_EPOCHS, lr=LEARNING_RATE,
+    weight_decay=WEIGHT_DECAY, num_classes=NUM_CLASSES,
+    ignore_index=IGNORE_INDEX, class_names=CLASS_NAMES,
+    mean=MEAN, std=STD, base_channels=BASE_CHANNELS,
+    torch_version=str(torch.__version__),
+    torchvision_version=str(torchvision.__version__),
+    gpu=torch.cuda.get_device_name(DEVICE), run_id=RUN_ID,
+    checkpoint_rule="min validation CE",
+    selection_rule="max validation mIoU at checkpoint",
+)
+(OUTPUT_DIR / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+print(f"PyTorch: {torch.__version__} | GPU: {torch.cuda.get_device_name(DEVICE)}")
+print(f"Output dir: {OUTPUT_DIR.resolve()}")
+
+
+# ==============================================================================
+# 2. DỮ LIỆU KVASIR-SEG VÀ EDA (02_data)
+# ==============================================================================
+def find_images_and_masks(root_dir: Path) -> tuple[Path, Path] | None:
+    if not root_dir.exists():
+        return None
+    for root, dirs, _ in os.walk(root_dir):
+        if "images" in dirs and "masks" in dirs:
+            return Path(root) / "images", Path(root) / "masks"
+    return None
+
+
+def resolve_kvasir_paths() -> tuple[Path, Path]:
+    """Tự động tìm hoặc tải bộ dữ liệu Kvasir-SEG (bỏ qua lỗi SSL trên Windows)."""
+    for candidate in [Path("/kaggle/input"), BASE_DIR / "kvasir_data", Path("./kvasir_data")]:
+        found = find_images_and_masks(candidate)
+        if found is not None:
+            return found
+
+    local_root = BASE_DIR / "kvasir_data"
+    local_root.mkdir(parents=True, exist_ok=True)
+    zip_path = local_root / "kvasir-seg.zip"
+
+    def download_zip() -> None:
+        url = "https://datasets.simula.no/downloads/kvasir-seg.zip"
+        print(f"Đang tải bộ dữ liệu Kvasir-SEG từ {url} ...")
+        ssl_ctx = ssl._create_unverified_context()
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, context=ssl_ctx) as resp, open(zip_path, "wb") as f:
+            total = int(resp.headers.get("Content-Length", 0))
+            downloaded = 0
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                if total > 0:
+                    pct = 100.0 * downloaded / total
+                    print(f"\rĐã tải: {downloaded / (1024**2):.1f} / {total / (1024**2):.1f} MB ({pct:.1f}%)", end="")
+                else:
+                    print(f"\rĐã tải: {downloaded / (1024**2):.1f} MB", end="")
+        print("\nTải hoàn tất! Đang giải nén...")
+
+    if not zip_path.exists():
+        download_zip()
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(local_root)
+    except zipfile.BadZipFile:
+        zip_path.unlink(missing_ok=True)
+        download_zip()
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(local_root)
+
+    found = find_images_and_masks(local_root)
+    if found is not None:
+        return found
+    raise FileNotFoundError("Không tìm thấy thư mục images/ và masks/ sau khi giải nén Kvasir-SEG.")
+
+
+images_dir, masks_dir = resolve_kvasir_paths()
+image_paths = sorted([
+    p for p in images_dir.iterdir()
+    if p.suffix.lower() in {".jpg", ".jpeg", ".png"} and (masks_dir / p.name).exists()
+])
+mask_paths = [masks_dir / p.name for p in image_paths]
+assert len(image_paths) > 0, "Danh sách ảnh Kvasir-SEG rỗng!"
+
+# Chia 70% Train / 15% Validation / 15% Test cố định theo SEED
+n_total = len(image_paths)
+indices = np.random.default_rng(SEED).permutation(n_total)
+n_val = round(n_total * 0.15)
+n_test = round(n_total * 0.15)
+
+val_indices = sorted(indices[:n_val].tolist())
+test_indices = sorted(indices[n_val : n_val + n_test].tolist())
+train_indices = sorted(indices[n_val + n_test :].tolist())
+
+assert set(train_indices).isdisjoint(val_indices)
+assert set(train_indices).isdisjoint(test_indices)
+assert set(val_indices).isdisjoint(test_indices)
+(OUTPUT_DIR / "split_indices.json").write_text(
+    json.dumps({"train": train_indices, "validation": val_indices, "test": test_indices}),
+    encoding="utf-8",
+)
+display(pd.DataFrame({
+    "split": ["Train", "Validation", "Test"],
+    "images": [len(train_indices), len(val_indices), len(test_indices)],
+}))
+
+
+class KvasirSegmentationDataset(Dataset):
+    """Dataset phân đoạn polyp Kvasir-SEG với augmentation đồng bộ ảnh–mask."""
+
+    def __init__(self, img_paths: list[Path], msk_paths: list[Path], indices: list[int], augment: bool = False):
+        self.img_paths = img_paths
+        self.msk_paths = msk_paths
+        self.indices = indices
+        self.augment = augment
+        self.color_jitter = ColorJitter(brightness=0.20, contrast=0.20, saturation=0.15)
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+        sample_id = self.indices[index]
+        image = Image.open(self.img_paths[sample_id]).convert("RGB")
+        raw_mask = Image.open(self.msk_paths[sample_id]).convert("L")
+
+        # Chuẩn hóa mask JPEG về nhãn nhị phân: 0 = Background, 1 = Polyp
+        raw_array = np.asarray(raw_mask, dtype=np.uint8)
+        mapped = (raw_array >= 128).astype(np.uint8)
+        mask = Image.fromarray(mapped, mode="L")
+
+        size = [IMAGE_SIZE, IMAGE_SIZE]
+        image = TF.resize(image, size, interpolation=InterpolationMode.BILINEAR)
+        mask = TF.resize(mask, size, interpolation=InterpolationMode.NEAREST)
+
+        if self.augment:
+            if random.random() < 0.5:
+                image, mask = TF.hflip(image), TF.hflip(mask)
+            if random.random() < 0.5:
+                image, mask = TF.vflip(image), TF.vflip(mask)
+            angle = random.uniform(-15.0, 15.0)
+            image = TF.rotate(image, angle, interpolation=InterpolationMode.BILINEAR, fill=127)
+            mask = TF.rotate(mask, angle, interpolation=InterpolationMode.NEAREST, fill=IGNORE_INDEX)
+            image = self.color_jitter(image)
+
+        image_tensor = TF.normalize(TF.to_tensor(image), MEAN, STD)
+        mask_tensor = torch.from_numpy(np.array(mask, dtype=np.int64))
+        return image_tensor, mask_tensor, sample_id
+
+
+def seed_worker(worker_id: int) -> None:
+    worker_seed = torch.initial_seed() % 2**32
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
+def make_loader(dataset: Dataset, shuffle: bool = False, seed: int = SEED) -> DataLoader:
+    return DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=shuffle,
+        num_workers=NUM_WORKERS,
+        pin_memory=True,
+        persistent_workers=NUM_WORKERS > 0,
+        worker_init_fn=seed_worker,
+        generator=torch.Generator().manual_seed(seed),
+    )
+
+
+train_dataset = KvasirSegmentationDataset(image_paths, mask_paths, train_indices, augment=False)
+train_aug_dataset = KvasirSegmentationDataset(image_paths, mask_paths, train_indices, augment=True)
+val_dataset = KvasirSegmentationDataset(image_paths, mask_paths, val_indices, augment=False)
+test_dataset = KvasirSegmentationDataset(image_paths, mask_paths, test_indices, augment=False)
+
+# Trực quan hóa mẫu dữ liệu & phân bố pixel
+PALETTE = np.array([[0.20, 0.40, 0.85], [0.92, 0.25, 0.25], [0.20, 0.20, 0.20]])
+MASK_CMAP = ListedColormap(PALETTE)
+MASK_NORM = BoundaryNorm(np.arange(-0.5, NUM_CLASSES + 1.5), MASK_CMAP.N)
+LEGEND = [Patch(color=PALETTE[i], label=name) for i, name in enumerate(CLASS_NAMES + ["Ignore"])]
+
+
+def denormalize(image: torch.Tensor) -> np.ndarray:
+    x = image.detach().cpu().permute(1, 2, 0).numpy()
+    return np.clip(x * np.array(STD) + np.array(MEAN), 0, 1)
+
+
+def mask_array(mask: torch.Tensor) -> np.ndarray:
+    m = mask.detach().cpu().numpy().copy()
+    m[m == IGNORE_INDEX] = NUM_CLASSES
+    return m
+
+
+def plot_mask(ax, mask: torch.Tensor, title: str) -> None:
+    ax.imshow(mask_array(mask), cmap=MASK_CMAP, norm=MASK_NORM, interpolation="nearest")
+    ax.set_title(title, fontsize=10)
+    ax.axis("off")
+
+
+def finish_figure(fig, filename: str) -> None:
+    fig.savefig(OUTPUT_DIR / filename, dpi=150, bbox_inches="tight")
+    # plt.show()  # Bỏ comment nếu muốn xem trực tiếp từng biểu đồ khi chạy
+    plt.close(fig)
+
+fig, axes = plt.subplots(4, 5, figsize=(14, 10))
+for row, idx in enumerate(np.random.default_rng(SEED).choice(len(train_dataset), 4, replace=False)):
+    x, y, sid = train_dataset[int(idx)]
+    xa, ya, _ = train_aug_dataset[int(idx)]
+    rgb = denormalize(x)
+    axes[row, 0].imshow(rgb)
+    axes[row, 0].set_title(f"Image #{sid}")
+    axes[row, 0].axis("off")
+    plot_mask(axes[row, 1], y, "Ground truth")
+    axes[row, 2].imshow(0.60 * rgb + 0.40 * PALETTE[mask_array(y)])
+    axes[row, 2].set_title("Overlay")
+    axes[row, 2].axis("off")
+    axes[row, 3].imshow(denormalize(xa))
+    axes[row, 3].set_title("Augmented image")
+    axes[row, 3].axis("off")
+    plot_mask(axes[row, 4], ya, "Augmented mask")
+fig.legend(handles=LEGEND, loc="lower center", ncol=3)
+fig.tight_layout(rect=[0, 0.04, 1, 1])
+finish_figure(fig, "01_data_examples.png")
+
+
+def count_pixels(dataset: Dataset) -> np.ndarray:
+    counts = torch.zeros(NUM_CLASSES + 1, dtype=torch.long)
+    for _, masks, _ in make_loader(dataset):
+        flat = masks.reshape(-1)
+        valid = flat != IGNORE_INDEX
+        counts[:NUM_CLASSES] += torch.bincount(flat[valid], minlength=NUM_CLASSES)
+        counts[-1] += (~valid).sum()
+    return counts.numpy()
+
+
+pixel_rows = []
+for split, ds in [("train", train_dataset), ("validation", val_dataset)]:
+    counts = count_pixels(ds)
+    for i, name in enumerate(CLASS_NAMES + ["Ignore"]):
+        pixel_rows.append(
+            dict(
+                split=split,
+                class_name=name,
+                pixels=int(counts[i]),
+                fraction_all=f"{counts[i] / counts.sum():.2%}",
+            )
+        )
+pixel_df = pd.DataFrame(pixel_rows)
+pixel_df.to_csv(OUTPUT_DIR / "pixel_distribution.csv", index=False)
+display(pixel_df)
+
+
+# ==============================================================================
+# 3. KIẾN TRÚC ENCODER–DECODER & U-NET (03_models)
+# ==============================================================================
+class ConvBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class UpBlock(nn.Module):
+    def __init__(self, in_channels: int, skip_channels: int, out_channels: int, use_skip: bool):
+        super().__init__()
+        self.use_skip = use_skip
+        self.conv = ConvBlock(in_channels + (skip_channels if use_skip else 0), out_channels)
+
+    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        if self.use_skip:
+            x = torch.cat([x, skip], dim=1)
+        return self.conv(x)
+
+
+class SegmentationNet(nn.Module):
+    def __init__(self, num_classes: int = NUM_CLASSES, base_channels: int = BASE_CHANNELS, use_skip: bool = True):
+        super().__init__()
+        c = base_channels
+        self.enc1 = ConvBlock(3, c)
+        self.enc2 = ConvBlock(c, 2 * c)
+        self.enc3 = ConvBlock(2 * c, 4 * c)
+        self.pool = nn.MaxPool2d(2)
+        self.bottleneck = ConvBlock(4 * c, 8 * c)
+        self.dec3 = UpBlock(8 * c, 4 * c, 4 * c, use_skip)
+        self.dec2 = UpBlock(4 * c, 2 * c, 2 * c, use_skip)
+        self.dec1 = UpBlock(2 * c, c, c, use_skip)
+        self.head = nn.Conv2d(c, num_classes, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        e1 = self.enc1(x)
+        e2 = self.enc2(self.pool(e1))
+        e3 = self.enc3(self.pool(e2))
+        b = self.bottleneck(self.pool(e3))
+        d3 = self.dec3(b, e3)
+        d2 = self.dec2(d3, e2)
+        d1 = self.dec1(d2, e1)
+        return self.head(d1)
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# ==============================================================================
+# 4. HÀM LOSS (CE & SOFT DICE), METRICS VÀ ENGINE (04_engine)
+# ==============================================================================
+def soft_dice_loss(logits: torch.Tensor, masks: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    probs = logits.float().softmax(dim=1)
+    valid = masks != IGNORE_INDEX
+    safe_masks = masks.masked_fill(~valid, 0)
+    targets = F.one_hot(safe_masks, NUM_CLASSES).permute(0, 3, 1, 2).float()
+    probs = probs * valid.unsqueeze(1)
+    targets = targets * valid.unsqueeze(1)
+    dims = (0, 2, 3)
+    intersection = (probs * targets).sum(dims)
+    target_sum = targets.sum(dims)
+    denom = probs.sum(dims) + target_sum
+    dice = (2 * intersection + eps) / (denom + eps)
+    present = (target_sum > 0).float()
+    return ((1 - dice) * present).sum() / present.sum().clamp_min(1)
+
+
+class SegmentationLoss(nn.Module):
+    def __init__(self, loss_type: str):
+        super().__init__()
+        assert loss_type in ("ce", "ce_dice")
+        self.loss_type = loss_type
+
+    def forward(self, logits: torch.Tensor, masks: torch.Tensor):
+        n_valid = (masks != IGNORE_INDEX).sum()
+        ce = F.cross_entropy(logits.float(), masks, ignore_index=IGNORE_INDEX, reduction="sum") / n_valid.clamp_min(1)
+        objective = ce if self.loss_type == "ce" else 0.5 * ce + 0.5 * soft_dice_loss(logits, masks)
+        return objective, ce, n_valid
+
+
+def confusion_matrix_pixels(masks: torch.Tensor, predictions: torch.Tensor) -> torch.Tensor:
+    valid = masks != IGNORE_INDEX
+    encoded = masks[valid] * NUM_CLASSES + predictions[valid]
+    return torch.bincount(encoded, minlength=NUM_CLASSES**2).reshape(NUM_CLASSES, NUM_CLASSES)
+
+
+def metrics_from_confusion(confusion: torch.Tensor) -> dict:
+    cm = confusion.detach().cpu().numpy().astype(np.float64)
+    tp = np.diag(cm)
+    gt = cm.sum(axis=1)
+    pred = cm.sum(axis=0)
+    union = gt + pred - tp
+    iou = np.divide(tp, union, out=np.full(NUM_CLASSES, np.nan), where=union > 0)
+    dice = np.divide(2 * tp, gt + pred, out=np.full(NUM_CLASSES, np.nan), where=(gt + pred) > 0)
+    return {
+        "pixel_accuracy": float(tp.sum() / cm.sum()) if cm.sum() else float("nan"),
+        "miou": float(np.nanmean(iou)) if np.any(union > 0) else float("nan"),
+        "mdice": float(np.nanmean(dice)) if np.any(union > 0) else float("nan"),
+        "class_iou": iou,
+        "class_dice": dice,
+        "confusion": cm.astype(np.int64),
+    }
+
+
+def train_one_epoch(
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: SegmentationLoss,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+) -> dict:
+    model.train()
+    cm = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long, device=DEVICE)
+    ce_sum = torch.zeros((), device=DEVICE)
+    objective_sum = torch.zeros((), device=DEVICE)
+    pixel_count = torch.zeros((), dtype=torch.long, device=DEVICE)
+    num_images = 0
+
+    for images, masks, _ in loader:
+        images = images.to(DEVICE, non_blocking=True)
+        masks = masks.to(DEVICE, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            logits = model(images)
+            objective, ce, n_valid = criterion(logits, masks)
+        scaler.scale(objective).backward()
+        scaler.step(optimizer)
+        scaler.update()
+
+        with torch.no_grad():
+            cm += confusion_matrix_pixels(masks, logits.detach().argmax(dim=1))
+            ce_sum += ce.detach() * n_valid
+            pixel_count += n_valid
+            objective_sum += objective.detach() * images.size(0)
+        num_images += images.size(0)
+
+    metrics = metrics_from_confusion(cm)
+    metrics.update(
+        ce_loss=float((ce_sum / pixel_count.clamp_min(1)).item()),
+        objective=float((objective_sum / num_images).item()),
+    )
+    return metrics
+
+
+@torch.inference_mode()
+def evaluate(model: nn.Module, loader: DataLoader) -> dict:
+    model.eval()
+    criterion = SegmentationLoss("ce")
+    cm = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long, device=DEVICE)
+    ce_sum = torch.zeros((), device=DEVICE)
+    pixel_count = torch.zeros((), dtype=torch.long, device=DEVICE)
+
+    for images, masks, _ in loader:
+        images = images.to(DEVICE, non_blocking=True)
+        masks = masks.to(DEVICE, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            logits = model(images)
+            _, ce, n_valid = criterion(logits, masks)
+        cm += confusion_matrix_pixels(masks, logits.argmax(dim=1))
+        ce_sum += ce * n_valid
+        pixel_count += n_valid
+
+    metrics = metrics_from_confusion(cm)
+    metrics["ce_loss"] = float((ce_sum / pixel_count.clamp_min(1)).item())
+    return metrics
+
+
+# ==============================================================================
+# 5. BỐN THÍ NGHIỆM ĐỐI CHỨNG E1 – E4 (05_training & 06_experiments)
+# ==============================================================================
+@dataclass(frozen=True)
+class ExperimentConfig:
+    name: str
+    use_skip: bool
+    augment: bool
+    loss_type: str
+
+
+EXPERIMENTS = [
+    ExperimentConfig("E1_EncoderDecoder_CE", False, False, "ce"),
+    ExperimentConfig("E2_UNet_CE", True, False, "ce"),
+    ExperimentConfig("E3_UNet_Aug_CE", True, True, "ce"),
+    ExperimentConfig("E4_UNet_Aug_CEDice", True, True, "ce_dice"),
+]
+
+
+def fit_model(
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    experiment: ExperimentConfig,
+    checkpoint_path: Path,
+) -> tuple[pd.DataFrame, int]:
+    criterion = SegmentationLoss(experiment.loss_type)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=LEARNING_RATE / 20)
+    scaler = torch.amp.GradScaler("cuda")
+
+    best_val_ce, best_epoch = math.inf, 0
+    rows = []
+
+    for epoch in range(1, NUM_EPOCHS + 1):
+        t0 = time.perf_counter()
+        tr = train_one_epoch(model, train_loader, criterion, optimizer, scaler)
+        va = evaluate(model, val_loader)
+        dt = time.perf_counter() - t0
+
+        improved = va["ce_loss"] < best_val_ce
+        if improved:
+            best_val_ce, best_epoch = va["ce_loss"], epoch
+            torch.save({"model_state_dict": model.state_dict(), "epoch": epoch}, checkpoint_path)
+
+        row = dict(
+            epoch=epoch,
+            lr=optimizer.param_groups[0]["lr"],
+            seconds=dt,
+            train_ce=tr["ce_loss"],
+            val_ce=va["ce_loss"],
+            train_miou=tr["miou"],
+            val_miou=va["miou"],
+            train_mdice=tr["mdice"],
+            val_mdice=va["mdice"],
+            train_pixel_accuracy=tr["pixel_accuracy"],
+            val_pixel_accuracy=va["pixel_accuracy"],
+        )
+        for i, cname in enumerate(CLASS_NAMES):
+            row[f"val_iou_{cname}"] = float(va["class_iou"][i])
+        rows.append(row)
+
+        print(
+            f"Epoch {epoch:02d}/{NUM_EPOCHS} | CE {tr['ce_loss']:.4f}/{va['ce_loss']:.4f} | "
+            f"mIoU {tr['miou']:.4f}/{va['miou']:.4f} | Polyp IoU {va['class_iou'][1]:.4f} | "
+            f"{dt:.1f}s" + (" | BEST" if improved else "")
+        )
+        scheduler.step()
+
+    return pd.DataFrame(rows), best_epoch
+
+
+def load_best_model(experiment: ExperimentConfig, checkpoint_path: Path) -> nn.Module:
+    model = SegmentationNet(use_skip=experiment.use_skip).to(DEVICE)
+    ckpt = torch.load(checkpoint_path, map_location=DEVICE, weights_only=True)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+    return model
+
+
+def class_metrics_table(metrics: dict) -> pd.DataFrame:
+    return pd.DataFrame({
+        "class_name": CLASS_NAMES,
+        "iou": metrics["class_iou"],
+        "dice": metrics["class_dice"],
+        "gt_pixels": metrics["confusion"].sum(axis=1),
+    })
+
+
+def plot_learning_curves(history: pd.DataFrame, name: str, best_epoch: int) -> None:
+    fig, axes = plt.subplots(2, 3, figsize=(15, 8))
+    for ax, key, label in zip(
+        axes.flat[:4],
+        ["ce", "miou", "mdice", "pixel_accuracy"],
+        ["Cross Entropy", "mIoU", "mDice", "Pixel accuracy"],
+    ):
+        ax.plot(history.epoch, history[f"train_{key}"], marker="o", label="Train")
+        ax.plot(history.epoch, history[f"val_{key}"], marker="o", label="Validation")
+        ax.axvline(best_epoch, color="gray", linestyle="--", label="Best CE epoch")
+        ax.set_title(label)
+        ax.set_xlabel("Epoch")
+        ax.grid(alpha=0.25)
+        ax.legend(fontsize=8)
+    ax = axes.flat[4]
+    for name_class in CLASS_NAMES:
+        ax.plot(history.epoch, history[f"val_iou_{name_class}"], marker="o", label=name_class)
+    ax.axvline(best_epoch, color="gray", linestyle="--")
+    ax.set_title("Validation IoU per class")
+    ax.set_xlabel("Epoch")
+    ax.legend(fontsize=8)
+    ax.grid(alpha=0.25)
+    axes.flat[5].plot(history.epoch, history.lr, marker="o")
+    axes.flat[5].set_title("Learning rate")
+    axes.flat[5].set_xlabel("Epoch")
+    axes.flat[5].grid(alpha=0.25)
+    fig.suptitle(name)
+    fig.tight_layout()
+    finish_figure(fig, f"{name}_learning_curves.png")
+
+
+def run_experiment(experiment: ExperimentConfig) -> dict:
+    seed_everything(SEED)
+    exp_dir = OUTPUT_DIR / experiment.name
+    exp_dir.mkdir(exist_ok=True)
+    checkpoint_path = exp_dir / "best_model.pt"
+
+    train_loader = make_loader(train_aug_dataset if experiment.augment else train_dataset, shuffle=True)
+    val_loader = make_loader(val_dataset)
+    model = SegmentationNet(use_skip=experiment.use_skip).to(DEVICE)
+    n_params = count_parameters(model)
+    print(f"\n=== {experiment.name} | Parameters: {n_params:,} ===")
+
+    history, best_epoch = fit_model(model, train_loader, val_loader, experiment, checkpoint_path)
+    del model
+    model = load_best_model(experiment, checkpoint_path)
+    val = evaluate(model, val_loader)
+    best_row = history.loc[history.epoch == best_epoch].iloc[0]
+
+    summary = dict(
+        experiment=experiment.name,
+        parameters=n_params,
+        best_epoch=best_epoch,
+        val_ce=val["ce_loss"],
+        val_miou=val["miou"],
+        val_mdice=val["mdice"],
+        val_pixel_accuracy=val["pixel_accuracy"],
+        miou_gap_at_best=float(best_row.train_miou - val["miou"]),
+        seconds=float(history.seconds.sum()),
+    )
+    for i, name in enumerate(CLASS_NAMES):
+        summary[f"val_iou_{name}"] = float(val["class_iou"][i])
+        summary[f"val_dice_{name}"] = float(val["class_dice"][i])
+
+    table = class_metrics_table(val)
+    table.to_csv(exp_dir / "validation_per_class.csv", index=False)
+    pd.DataFrame(val["confusion"], index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(exp_dir / "validation_confusion.csv")
+    history.to_csv(exp_dir / "history.csv", index=False)
+    pd.DataFrame([summary]).to_csv(exp_dir / "summary.csv", index=False)
+    plot_learning_curves(history, experiment.name, best_epoch)
+
+    del model, train_loader, val_loader
+    torch.cuda.empty_cache()
+    return {
+        "config": experiment,
+        "history": history,
+        "summary": summary,
+        "checkpoint": checkpoint_path,
+        "validation": val,
+    }
+
+
+results = {exp.name[:2]: run_experiment(exp) for exp in EXPERIMENTS}
+
+
+# ==============================================================================
+# 6. SO SÁNH MÔ HÌNH, PHÂN TÍCH LỖI VALIDATION & ĐÁNH GIÁ TEST (07 & 08)
+# ==============================================================================
+summary_df = pd.DataFrame([results[k]["summary"] for k in ["E1", "E2", "E3", "E4"]])
+summary_df.to_csv(OUTPUT_DIR / "experiment_summary.csv", index=False)
+print("\n=== BẢNG TỔNG KẾT 4 THÍ NGHIỆM TRÊN VALIDATION ===")
+display(
+    summary_df[
+        [
+            "experiment",
+            "parameters",
+            "best_epoch",
+            "val_ce",
+            "val_miou",
+            "val_mdice",
+            "val_pixel_accuracy",
+            "val_iou_Background",
+            "val_iou_Polyp",
+        ]
+    ].round(4)
+)
+
+# Bảng phân tích tách nhân tố (Ablation)
+comparisons = []
+for before, after, factor in [(0, 1, "Skip connections"), (1, 2, "Augmentation"), (2, 3, "CE + Dice")]:
+    a, b = summary_df.iloc[before], summary_df.iloc[after]
+    comparisons.append({
+        "factor": factor,
+        "comparison": f"E{after+1} - E{before+1}",
+        "delta_miou_pp": 100 * (b.val_miou - a.val_miou),
+        "delta_polyp_iou_pp": 100 * (b.val_iou_Polyp - a.val_iou_Polyp),
+        "delta_ce": b.val_ce - a.val_ce,
+    })
+comparison_df = pd.DataFrame(comparisons)
+comparison_df.to_csv(OUTPUT_DIR / "ablation_deltas.csv", index=False)
+display(comparison_df.round(3))
+
+# Biểu đồ so sánh 4 thí nghiệm
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+short_names = ["E1", "E2", "E3", "E4"]
+summary_df.assign(id=short_names).set_index("id")[["val_miou", "val_mdice", "val_pixel_accuracy"]].plot.bar(
+    ax=axes[0], rot=0
+)
+summary_df.assign(id=short_names).set_index("id")[[f"val_iou_{c}" for c in CLASS_NAMES]].rename(
+    columns={f"val_iou_{c}": c for c in CLASS_NAMES}
+).plot.bar(ax=axes[1], rot=0)
+for ax, title in zip(axes, ["Validation metrics", "Validation class IoU"]):
+    ax.set_ylim(0, 1)
+    ax.set_title(title)
+    ax.grid(axis="y", alpha=0.25)
+fig.tight_layout()
+finish_figure(fig, "03_experiment_comparison.png")
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+for key, result in results.items():
+    h = result["history"]
+    axes[0].plot(h.epoch, h.val_ce, marker="o", label=key)
+    axes[1].plot(h.epoch, h.val_miou, marker="o", label=key)
+for ax, title in zip(axes, ["Validation CE", "Validation mIoU"]):
+    ax.set_title(title)
+    ax.set_xlabel("Epoch")
+    ax.grid(alpha=0.25)
+    ax.legend()
+fig.tight_layout()
+finish_figure(fig, "04_validation_curves_comparison.png")
+
+# Chọn mô hình tốt nhất trên Validation
+winner_key = sorted(
+    results, key=lambda k: (-results[k]["summary"]["val_miou"], results[k]["summary"]["val_ce"], k)
+)[0]
+winner = results[winner_key]
+selection = {
+    "selected_id": winner_key,
+    "summary": winner["summary"],
+    "experiment": asdict(winner["config"]),
+    "checkpoint": str(winner["checkpoint"].relative_to(OUTPUT_DIR)),
+}
+(OUTPUT_DIR / "selection.json").write_text(json.dumps(selection, indent=2), encoding="utf-8")
+print(f"\nMô hình được chọn theo Validation: {winner['config'].name} (Best CE Epoch: {winner['summary']['best_epoch']})")
+best_model = load_best_model(winner["config"], winner["checkpoint"])
+
+
+# Phân tích 4 mẫu lỗi tệ nhất trên Validation
+@torch.inference_mode()
+def analyze_validation_errors(model: nn.Module, dataset: Dataset, n_examples: int = 4) -> pd.DataFrame:
+    model.eval()
+    rows, predictions = [], {}
+    for images, masks, ids in make_loader(dataset):
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            preds = model(images.to(DEVICE, non_blocking=True)).argmax(dim=1).cpu()
+        for mask, pred, sid in zip(masks, preds, ids.tolist()):
+            m = metrics_from_confusion(confusion_matrix_pixels(mask, pred))
+            rows.append({
+                "sample_id": sid,
+                "image_miou": m["miou"],
+                "iou_Polyp": m["class_iou"][1],
+                "error_fraction": 1 - m["pixel_accuracy"],
+            })
+            predictions[sid] = pred.to(torch.uint8)
+
+    df = pd.DataFrame(rows).sort_values(["image_miou", "sample_id"]).reset_index(drop=True)
+    pos = {sid: i for i, sid in enumerate(dataset.indices)}
+    worst = df.head(n_examples)
+    fig, axes = plt.subplots(len(worst), 5, figsize=(14, 2.7 * len(worst)), squeeze=False)
+    for r, row in enumerate(worst.itertuples(index=False)):
+        sid = int(row.sample_id)
+        image, gt, _ = dataset[pos[sid]]
+        pred = predictions[sid].long()
+        rgb = denormalize(image)
+        axes[r, 0].imshow(rgb)
+        axes[r, 0].set_title(f"Val #{sid}")
+        axes[r, 0].axis("off")
+        plot_mask(axes[r, 1], gt, "Ground truth")
+        plot_mask(axes[r, 2], pred, f"Pred | mIoU {row.image_miou:.3f}")
+        axes[r, 3].imshow(0.65 * rgb + 0.35 * PALETTE[mask_array(pred)])
+        axes[r, 3].set_title("Overlay")
+        axes[r, 3].axis("off")
+        err = torch.zeros_like(gt)
+        err[(gt != IGNORE_INDEX) & (gt != pred)] = 1
+        err[gt == IGNORE_INDEX] = 2
+        axes[r, 4].imshow(
+            err.numpy(),
+            cmap=ListedColormap(["#f4f4f4", "#e53935", "#444444"]),
+            vmin=0,
+            vmax=2,
+            interpolation="nearest",
+        )
+        axes[r, 4].set_title(f"Error {row.error_fraction:.1%}")
+        axes[r, 4].axis("off")
+    fig.suptitle("Worst validation samples (red = wrong pixel)")
+    fig.tight_layout()
+    finish_figure(fig, "06_validation_worst_samples.png")
+    return df
+
+
+val_error_df = analyze_validation_errors(best_model, val_dataset)
+
+# Đánh giá duy nhất 1 lần trên tập Test độc lập
+test_metrics = evaluate(best_model, make_loader(test_dataset))
+print("\n=== KẾT QUẢ ĐÁNH GIÁ CUỐI CÙNG TRÊN TẬP TEST ===")
+print(
+    f"Test CE: {test_metrics['ce_loss']:.4f} | Test Pixel Acc: {test_metrics['pixel_accuracy']:.4f} | "
+    f"Test mIoU: {test_metrics['miou']:.4f} | Test mDice: {test_metrics['mdice']:.4f}"
+)
+display(
+    pd.DataFrame({
+        "Class": CLASS_NAMES,
+        "Test_IoU": test_metrics["class_iou"],
+        "Test_Dice": test_metrics["class_dice"],
+        "GT_Pixels": test_metrics["confusion"].sum(axis=1),
+    }).round(4)
+)
+
+
+# Suy luận minh họa trên 1 ảnh Test ở kích thước gốc
+@torch.inference_mode()
+def predict_image(model: nn.Module, image: Image.Image) -> np.ndarray:
+    model.eval()
+    image = image.convert("RGB")
+    w, h = image.size
+    resized = TF.resize(image, [IMAGE_SIZE, IMAGE_SIZE], interpolation=InterpolationMode.BILINEAR)
+    x = TF.normalize(TF.to_tensor(resized), MEAN, STD).unsqueeze(0).to(DEVICE)
+    with torch.autocast(device_type="cuda", dtype=torch.float16):
+        logits = model(x)
+    logits = F.interpolate(logits.float(), size=(h, w), mode="bilinear", align_corners=False)
+    return logits.argmax(dim=1).squeeze(0).cpu().numpy().astype(np.uint8)
+
+
+example_image = Image.open(image_paths[test_indices[0]]).convert("RGB")
+example_rgb = np.asarray(example_image) / 255.0
+prediction = predict_image(best_model, example_image)
+fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+axes[0].imshow(example_rgb)
+axes[0].set_title("Original test image")
+axes[1].imshow(prediction, cmap=MASK_CMAP, norm=MASK_NORM)
+axes[1].set_title("Predicted mask")
+axes[2].imshow(0.65 * example_rgb + 0.35 * PALETTE[prediction])
+axes[2].set_title("Overlay")
+for ax in axes:
+    ax.axis("off")
+fig.legend(handles=LEGEND[:NUM_CLASSES], loc="lower center", ncol=2)
+fig.tight_layout(rect=[0, 0.05, 1, 1])
+finish_figure(fig, "10_inference_example.png")
+Image.fromarray(prediction * 255).save(OUTPUT_DIR / "inference_label_mask.png")
+print(f"\nHoàn tất! Toàn bộ biểu đồ, file CSV và checkpoint đã lưu tại:\n{OUTPUT_DIR.resolve()}")
